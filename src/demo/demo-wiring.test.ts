@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 // workflow on purpose: the test encodes the approved pin independently, so an
 // unreviewed re-pin of the workflow fails here instead of drifting silently.
 // Update this in lockstep with the workflow's usabl-dev/usabl checkouts.
-const TRUSTED_ENGINE = 'e3ef958266727382f99030420942abf23db38751'
+const TRUSTED_ENGINE = 'd7161484d53352a8e491f6585afc8185937cf45d'
 
 async function rootFile(path: string): Promise<string> {
   return readFile(path, 'utf8')
@@ -65,19 +65,19 @@ function jobBlock(workflow: string, jobName: string): string {
 describe('team demo wiring', () => {
   it('pins CI to the trusted engine and splits accessibility from policy', async () => {
     const workflow = await rootFile('.github/workflows/usabl-gate.yml')
+    const history = await rootFile('.github/workflows/usabl-history.yml')
     const codeowners = await rootFile('.github/CODEOWNERS')
-    const pins = enginePins(workflow)
-    expect(pins.length).toBeGreaterThan(0)
-    expect(pins.every((ref) => ref === TRUSTED_ENGINE)).toBe(true)
-    expect(workflow).toContain('npx playwright install --with-deps chromium')
-    expect(workflow).toContain('check --ci --trusted-ref')
+    expect(enginePins(workflow)).toEqual([TRUSTED_ENGINE])
+    expect(enginePins(history)).toEqual([TRUSTED_ENGINE])
+    expect(workflow).toContain('node node_modules/playwright/cli.js install --with-deps chromium')
+    expect(workflow).toContain('check --ci --trusted-ref "${BASE_SHA}" --isolated-browser')
     expect(workflow).toContain('usabl-policy:')
     expect(workflow).toContain('if: always()')
     expect(workflow).toContain('enforce policy --trusted-ref')
     expect(workflow).toContain('enforce accessibility')
     expect(workflow).toContain('pull_request_review:')
     expect(workflow).toContain('submitted, edited, dismissed')
-    expect(workflow).toContain('github.event.pull_request.base.ref')
+    expect(workflow).toContain('github.event.pull_request.base.sha')
     expect(workflow).toContain('github.event.pull_request.head.sha')
     expect(workflow).not.toContain('github.base_ref')
     expect(codeowners).toContain('@eparenti')
@@ -86,21 +86,27 @@ describe('team demo wiring', () => {
     expect(ownerRules(codeowners)).not.toContain('@usabl-dev')
   })
 
-  it('runs the head-executing scan only on pull_request and re-checks policy without executing head code', async () => {
+  it('builds the app only on pull requests and checks policy from the trusted base on review', async () => {
     const workflow = await rootFile('.github/workflows/usabl-gate.yml')
-    const scan = jobBlock(workflow, 'gate-comment')
+    const build = jobBlock(workflow, 'build-app')
+    const scan = jobBlock(workflow, 'usabl-scan')
     const policy = jobBlock(workflow, 'usabl-policy')
 
-    // The scan starts the fixture, and npm run dev executes PR head code. A
-    // pull_request event denies secrets to fork head code, but pull_request_review
-    // carries base-repo secrets, so the scan must be fenced to pull_request only.
-    expect(scan).toContain('npm run dev')
-    expect(scan).toContain("if: github.event_name == 'pull_request'")
+    expect(build).toContain("if: github.event_name == 'pull_request'")
+    expect(build).toContain('ref: ${{ github.event.pull_request.head.sha }}')
+    expect(build).toContain('persist-credentials: false')
+    expect(build).toContain('npm ci --ignore-scripts')
+    expect(build).toContain('npm run build')
+    expect(scan).toContain("github.event_name == 'pull_request_review' && needs.build-app.result == 'skipped'")
+    expect(scan).toContain('serve-build --dir')
+    expect(scan).not.toMatch(/npm run (build|dev)/)
 
     // The policy re-check also runs on review events, which carry base-repo secrets.
     // It must never check out or execute PR head code. It reads the head only as git
     // objects (refs/pull/<n>/head) and decides from trusted refs and the reviews API.
-    expect(policy).not.toContain('npm run dev')
+    expect(policy).not.toMatch(/npm run (build|dev)/)
+    expect(policy).toContain('ref: ${{ github.event.pull_request.base.sha }}')
+    expect(policy).toContain('enforce policy --trusted-ref "${BASE_SHA}"')
     expect(policy).not.toContain('ref: ${{ github.event.pull_request.head.sha }}')
     expect(policy).toContain('pull/')
   })
